@@ -586,3 +586,85 @@
 (define-read-only (get-reward-pool)
   (var-get reward-pool)
 )
+
+(define-constant ERR_SCHEDULE_INACTIVE (err u107))
+
+(define-map auto-topups
+  uint
+  {
+    payer: principal,
+    amount: uint,
+    start-day: uint,
+    end-day: uint,
+    last-processed-day: uint,
+    active: bool
+  }
+)
+
+(define-public (subscribe-autotopup (device-id uint) (amount uint) (start-day uint) (end-day uint))
+  (let
+    (
+      (device (unwrap! (map-get? devices device-id) ERR_DEVICE_NOT_FOUND))
+      (current-day (get-current-day))
+    )
+    (asserts! (get active device) ERR_DEVICE_INACTIVE)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= start-day end-day) ERR_INVALID_AMOUNT)
+    (asserts! (>= start-day current-day) ERR_INVALID_AMOUNT)
+    (ok (map-set auto-topups device-id {
+      payer: tx-sender,
+      amount: amount,
+      start-day: start-day,
+      end-day: end-day,
+      last-processed-day: u0,
+      active: true
+    }))
+  )
+)
+
+(define-public (cancel-autotopup (device-id uint))
+  (let
+    (
+      (subscription (unwrap! (map-get? auto-topups device-id) ERR_DEVICE_NOT_FOUND))
+    )
+    (asserts! (is-eq (get payer subscription) tx-sender) ERR_UNAUTHORIZED)
+    (ok (map-set auto-topups device-id (merge subscription { active: false })))
+  )
+)
+
+(define-public (process-autotopup (device-id uint))
+  (let
+    (
+      (subscription (unwrap! (map-get? auto-topups device-id) ERR_DEVICE_NOT_FOUND))
+      (device (unwrap! (map-get? devices device-id) ERR_DEVICE_NOT_FOUND))
+      (current-day (get-current-day))
+      (payer (get payer subscription))
+      (amount (get amount subscription))
+      (payer-balance (default-to u0 (map-get? user-balances payer)))
+      (daily-rate (get daily-rate device))
+      (credits (calculate-energy-credits amount daily-rate))
+    )
+    (asserts! (get active subscription) ERR_SCHEDULE_INACTIVE)
+    (asserts! (get active device) ERR_DEVICE_INACTIVE)
+    (asserts! (>= current-day (get start-day subscription)) ERR_SCHEDULE_INACTIVE)
+    (asserts! (<= current-day (get end-day subscription)) ERR_SCHEDULE_INACTIVE)
+    (asserts! (< (get last-processed-day subscription) current-day) ERR_ALREADY_PAID)
+    (asserts! (is-payment-due device-id) ERR_ALREADY_PAID)
+    (asserts! (>= payer-balance amount) ERR_INSUFFICIENT_FUNDS)
+    (map-set user-balances payer (- payer-balance amount))
+    (var-set contract-balance (+ (var-get contract-balance) amount))
+    (asserts! (update-device-payment device-id amount) ERR_DEVICE_NOT_FOUND)
+    (add-energy-credits device-id credits)
+    (map-set payment-history
+      { device-id: device-id, block: stacks-block-height }
+      { payer: payer, amount: amount, timestamp: stacks-block-height }
+    )
+    (map-set auto-topups device-id (merge subscription { last-processed-day: current-day }))
+    (var-set total-energy-consumed (+ (var-get total-energy-consumed) amount))
+    (ok credits)
+  )
+)
+
+(define-read-only (get-autotopup (device-id uint))
+  (map-get? auto-topups device-id)
+)
