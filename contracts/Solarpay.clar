@@ -588,6 +588,62 @@
 )
 
 (define-constant ERR_SCHEDULE_INACTIVE (err u107))
+(define-constant ERR_NO_ACTIVE_SLA (err u108))
+(define-constant ERR_INVALID_SLA_TIER (err u109))
+(define-constant ERR_COOLDOWN_ACTIVE (err u110))
+(define-constant ERR_INVALID_UPTIME (err u111))
+
+(define-constant SLA_TIER_BRONZE u1)
+(define-constant SLA_TIER_SILVER u2)
+(define-constant SLA_TIER_GOLD u3)
+
+(define-constant BRONZE_MIN_UPTIME u800)
+(define-constant SILVER_MIN_UPTIME u950)
+(define-constant GOLD_MIN_UPTIME u990)
+
+(define-constant PENALTY_RATE u10)
+(define-constant COOLDOWN_BLOCKS u1440)
+(define-constant BREACH_ID_COUNTER u0)
+
+(define-map sla-configs
+  uint
+  {
+    tier: uint,
+    start-height: uint,
+    min-uptime: uint,
+    active: bool
+  }
+)
+
+(define-map sla-metrics
+  uint
+  {
+    breach-count: uint,
+    last-claim-height: uint,
+    total-breaches: uint
+  }
+)
+
+(define-map breach-history
+  {
+    device-id: uint,
+    breach-index: uint
+  }
+  {
+    claimed-by: principal,
+    penalty-amount: uint,
+    claim-height: uint,
+    uptime-percent: uint
+  }
+)
+
+(define-map user-breach-claims
+  {
+    user: principal,
+    device-id: uint
+  }
+  uint
+)
 
 (define-map auto-topups
   uint
@@ -667,4 +723,168 @@
 
 (define-read-only (get-autotopup (device-id uint))
   (map-get? auto-topups device-id)
+)
+
+(define-private (get-min-uptime-for-tier (tier uint))
+  (if (is-eq tier SLA_TIER_BRONZE)
+    BRONZE_MIN_UPTIME
+    (if (is-eq tier SLA_TIER_SILVER)
+      SILVER_MIN_UPTIME
+      (if (is-eq tier SLA_TIER_GOLD)
+        GOLD_MIN_UPTIME
+        u0
+      )
+    )
+  )
+)
+
+(define-private (calculate-penalty (balance uint))
+  (/ (* balance PENALTY_RATE) u100)
+)
+
+(define-private (is-cooldown-active (last-claim-height uint))
+  (>= (- stacks-block-height last-claim-height) COOLDOWN_BLOCKS)
+)
+
+(define-public (set-device-sla (device-id uint) (tier uint))
+  (let (
+      (device (unwrap! (map-get? devices device-id) ERR_DEVICE_NOT_FOUND))
+      (min-uptime (get-min-uptime-for-tier tier))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> min-uptime u0) ERR_INVALID_SLA_TIER)
+    
+    (map-set sla-configs device-id {
+      tier: tier,
+      start-height: stacks-block-height,
+      min-uptime: min-uptime,
+      active: true
+    })
+    
+    (map-set sla-metrics device-id {
+      breach-count: u0,
+      last-claim-height: u0,
+      total-breaches: u0
+    })
+    
+    (ok {
+      device-id: device-id,
+      tier: tier,
+      min-uptime: min-uptime
+    })
+  )
+)
+
+(define-public (claim-sla-breach (device-id uint) (uptime-percent uint))
+  (let (
+      (device (unwrap! (map-get? devices device-id) ERR_DEVICE_NOT_FOUND))
+      (sla (unwrap! (map-get? sla-configs device-id) ERR_NO_ACTIVE_SLA))
+      (metrics (default-to { breach-count: u0, last-claim-height: u0, total-breaches: u0 }
+        (map-get? sla-metrics device-id)
+      ))
+      (user-claim (default-to u0
+        (map-get? user-breach-claims { user: tx-sender, device-id: device-id })
+      ))
+      (user-balance (default-to u0 (map-get? user-balances tx-sender)))
+      (penalty-amount (calculate-penalty user-balance))
+      (new-breach-index (get total-breaches metrics))
+    )
+    (asserts! (get active sla) ERR_NO_ACTIVE_SLA)
+    (asserts! (<= uptime-percent u1000) ERR_INVALID_UPTIME)
+    (asserts! (< uptime-percent (get min-uptime sla)) ERR_INVALID_UPTIME)
+    (asserts! (is-cooldown-active user-claim) ERR_COOLDOWN_ACTIVE)
+    
+    (map-set breach-history
+      { device-id: device-id, breach-index: new-breach-index }
+      {
+        claimed-by: tx-sender,
+        penalty-amount: penalty-amount,
+        claim-height: stacks-block-height,
+        uptime-percent: uptime-percent
+      }
+    )
+    
+    (map-set user-breach-claims
+      { user: tx-sender, device-id: device-id }
+      stacks-block-height
+    )
+    
+    (map-set sla-metrics device-id
+      (merge metrics {
+        breach-count: (+ (get breach-count metrics) u1),
+        last-claim-height: stacks-block-height,
+        total-breaches: (+ new-breach-index u1)
+      })
+    )
+    
+    (map-set user-balances tx-sender (+ user-balance penalty-amount))
+    
+    (ok {
+      breach-index: new-breach-index,
+      penalty-amount: penalty-amount,
+      uptime-percent: uptime-percent
+    })
+  )
+)
+
+(define-public (verify-breach (device-id uint) (uptime-percent uint))
+  (let (
+      (sla (unwrap! (map-get? sla-configs device-id) ERR_NO_ACTIVE_SLA))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (get active sla) ERR_NO_ACTIVE_SLA)
+    (asserts! (<= uptime-percent u1000) ERR_INVALID_UPTIME)
+    (asserts! (< uptime-percent (get min-uptime sla)) ERR_INVALID_UPTIME)
+    
+    (ok {
+      verified: true,
+      device-id: device-id,
+      uptime-percent: uptime-percent,
+      required-uptime: (get min-uptime sla)
+    })
+  )
+)
+
+(define-public (cancel-sla (device-id uint))
+  (let (
+      (sla (unwrap! (map-get? sla-configs device-id) ERR_NO_ACTIVE_SLA))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (get active sla) ERR_NO_ACTIVE_SLA)
+    
+    (map-set sla-configs device-id (merge sla { active: false }))
+    
+    (ok {
+      device-id: device-id,
+      cancelled-at: stacks-block-height
+    })
+  )
+)
+
+(define-read-only (get-device-sla (device-id uint))
+  (map-get? sla-configs device-id)
+)
+
+(define-read-only (get-sla-breaches (device-id uint))
+  (map-get? sla-metrics device-id)
+)
+
+(define-read-only (get-breach-history (device-id uint) (breach-index uint))
+  (map-get? breach-history { device-id: device-id, breach-index: breach-index })
+)
+
+(define-read-only (get-sla-tier-info (tier uint))
+  (let ((min-uptime (get-min-uptime-for-tier tier)))
+    (if (> min-uptime u0)
+      (ok {
+        tier: tier,
+        min-uptime: min-uptime
+      })
+      (err ERR_INVALID_SLA_TIER)
+    )
+  )
+)
+
+(define-read-only (get-user-breach-claim (user principal) (device-id uint))
+  (map-get? user-breach-claims { user: user, device-id: device-id })
 )
